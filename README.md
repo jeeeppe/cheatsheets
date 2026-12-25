@@ -15,7 +15,7 @@ A simple command-line tool to manage a personal collection of text-based cheat s
 
 ### Requirements
 
-- Python 3.6+ (Recommended: Python 3.13.2)
+- Python 3.8+ (Recommended: Python 3.13.2)
 - No external dependencies (uses only the Python standard library)
 
 ### Setup
