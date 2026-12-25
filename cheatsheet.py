@@ -39,12 +39,53 @@ class CheatSheetCollection(TypedDict):
 
 
 # Configuration
-DEFAULT_STORAGE_PATH: str = os.path.expanduser("~/.cheatsheets.json")
+APP_NAME = "cheatsheets"
 DEFAULT_STORAGE_STRUCTURE: CheatSheetCollection = {"cheatsheets": []}
 
 
 def _default_structure() -> CheatSheetCollection:
     return copy.deepcopy(DEFAULT_STORAGE_STRUCTURE)
+
+
+def xdg_data_home() -> str:
+    """Return $XDG_DATA_HOME, or ~/.local/share when it is unset or not absolute."""
+    value = os.environ.get("XDG_DATA_HOME", "")
+    # The XDG Base Directory spec says relative paths are invalid and must be ignored.
+    if os.path.isabs(value):
+        return value
+    return os.path.join(os.path.expanduser("~"), ".local", "share")
+
+
+def default_storage_path() -> str:
+    return os.path.join(xdg_data_home(), APP_NAME, "cheatsheets.json")
+
+
+def legacy_storage_path() -> str:
+    return os.path.join(os.path.expanduser("~"), ".cheatsheets.json")
+
+
+def resolve_default_storage_path() -> str:
+    """Return the storage path to use by default, moving a pre-XDG file into place once."""
+    path = default_storage_path()
+    legacy = legacy_storage_path()
+    if os.path.exists(path) or not os.path.lexists(legacy):
+        return path
+
+    # Notices go to stderr so they never end up inside `export` output.
+    if os.path.islink(legacy):
+        # Moving a (possibly relative) symlink, e.g. one managed by GNU Stow, could break it.
+        print(f"Note: {legacy} is a symlink, so it was left in place and is still used. "
+              f"Point it at {path} to adopt the XDG location.", file=sys.stderr)
+        return legacy
+    try:
+        os.makedirs(os.path.dirname(path), mode=0o700, exist_ok=True)
+        shutil.move(legacy, path)
+    except OSError as e:
+        print(f"Warning: could not move {legacy} to {path} ({e}); still using {legacy}.",
+              file=sys.stderr)
+        return legacy
+    print(f"Moved your cheat sheets from {legacy} to {path}.", file=sys.stderr)
+    return path
 
 
 class CheatSheetManager:
@@ -55,13 +96,16 @@ class CheatSheetManager:
 
     def __init__(self, storage_path: Optional[str] = None) -> None:
         """Initialize the CheatSheetManager with the storage path."""
-        self.storage_path = DEFAULT_STORAGE_PATH if storage_path is None else storage_path
+        self.storage_path = resolve_default_storage_path() if storage_path is None else storage_path
         self.cheatsheets = self._load_cheatsheets()
 
     def _load_cheatsheets(self) -> CheatSheetCollection:
         """Load cheatsheets from the storage file or create if it doesn't exist."""
         try:
             if not os.path.exists(self.storage_path):
+                parent = os.path.dirname(self.storage_path)
+                if parent:
+                    os.makedirs(parent, mode=0o700, exist_ok=True)
                 with open(self.storage_path, "w") as f:
                     json.dump(DEFAULT_STORAGE_STRUCTURE, f, indent=2)
                 return _default_structure()

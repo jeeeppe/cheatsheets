@@ -7,6 +7,7 @@ import contextlib
 import io
 import json
 import os
+import stat
 import sys
 import tempfile
 import unittest
@@ -25,9 +26,13 @@ class CheatSheetTestCase(unittest.TestCase):
         self.addCleanup(self._tmp.cleanup)
         self.tmp = self._tmp.name
         self.storage_path = os.path.join(self.tmp, "cs.json")
-        env = patch.dict(os.environ, {"COLUMNS": "120"})
+        self.home = os.path.join(self.tmp, "home")
+        os.makedirs(self.home)
+        # Every test gets a throwaway HOME and no XDG_DATA_HOME, so nothing touches the real ones.
+        env = patch.dict(os.environ, {"COLUMNS": "120", "HOME": self.home})
         env.start()
         self.addCleanup(env.stop)
+        os.environ.pop("XDG_DATA_HOME", None)
 
     @staticmethod
     def make_sheet(**overrides: Any) -> dict[str, Any]:
@@ -78,10 +83,11 @@ class TestLoadSave(CheatSheetTestCase):
         self.assertEqual(self.load_disk(), {"cheatsheets": []})
         self.assertEqual(m.cheatsheets, {"cheatsheets": []})
 
-    def test_default_path_used_when_none(self) -> None:
-        with patch.object(cheatsheet, "DEFAULT_STORAGE_PATH", self.storage_path):
-            m = CheatSheetManager()
-        self.assertEqual(m.storage_path, self.storage_path)
+    def test_missing_parent_dirs_created(self) -> None:
+        path = os.path.join(self.tmp, "a", "b", "cs.json")
+        CheatSheetManager(path)
+        with open(path) as f:
+            self.assertEqual(json.load(f), {"cheatsheets": []})
 
     def test_loads_existing_data(self) -> None:
         self.seed(self.make_sheet())
@@ -135,6 +141,109 @@ class TestLoadSave(CheatSheetTestCase):
         self.assertEqual(disk["keyword_taxonomy"], taxonomy)
         self.assertEqual(disk["cheatsheets"][0]["keyword_path"], ["Computers", "Programming", "Python"])
         self.assertNotIn("keyword_path", disk["cheatsheets"][1])
+
+
+class TestXdgStorage(CheatSheetTestCase):
+    def xdg_file(self) -> str:
+        return os.path.join(self.home, ".local", "share", "cheatsheets", "cheatsheets.json")
+
+    def legacy_file(self) -> str:
+        return os.path.join(self.home, ".cheatsheets.json")
+
+    def write_json(self, path: str, *sheets: dict[str, Any]) -> None:
+        os.makedirs(os.path.dirname(path), exist_ok=True)
+        with open(path, "w") as f:
+            json.dump({"cheatsheets": list(sheets)}, f)
+
+    def new_manager(self) -> tuple[CheatSheetManager, str, str]:
+        out, err = io.StringIO(), io.StringIO()
+        with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+            m = CheatSheetManager()
+        return m, out.getvalue(), err.getvalue()
+
+    def test_default_is_local_share_when_xdg_unset(self) -> None:
+        self.assertEqual(cheatsheet.default_storage_path(), self.xdg_file())
+
+    def test_xdg_data_home_honored(self) -> None:
+        custom = os.path.join(self.tmp, "data")
+        with patch.dict(os.environ, {"XDG_DATA_HOME": custom}):
+            self.assertEqual(
+                cheatsheet.default_storage_path(), os.path.join(custom, "cheatsheets", "cheatsheets.json")
+            )
+
+    def test_empty_or_relative_xdg_data_home_ignored(self) -> None:
+        for value in ("", "relative/data", "~/data"):
+            with self.subTest(value=value), patch.dict(os.environ, {"XDG_DATA_HOME": value}):
+                self.assertEqual(cheatsheet.default_storage_path(), self.xdg_file())
+
+    def test_fresh_install_creates_private_xdg_dir(self) -> None:
+        m, out, err = self.new_manager()
+        self.assertEqual(m.storage_path, self.xdg_file())
+        with open(self.xdg_file()) as f:
+            self.assertEqual(json.load(f), {"cheatsheets": []})
+        mode = stat.S_IMODE(os.stat(os.path.dirname(self.xdg_file())).st_mode)
+        self.assertEqual(mode & 0o077, 0, oct(mode))
+        self.assertFalse(os.path.lexists(self.legacy_file()))
+        self.assertEqual((out, err), ("", ""))
+
+    def test_legacy_file_moved_once(self) -> None:
+        self.write_json(self.legacy_file(), self.make_sheet())
+        m, out, err = self.new_manager()
+        self.assertEqual(m.storage_path, self.xdg_file())
+        self.assertIsNotNone(m.get_cheatsheet("git_basics"))
+        self.assertFalse(os.path.lexists(self.legacy_file()))
+        self.assertIn("Moved your cheat sheets", err)
+        self.assertEqual(out, "")
+        _, _, err_again = self.new_manager()
+        self.assertEqual(err_again, "")
+
+    def test_existing_xdg_file_wins_and_legacy_untouched(self) -> None:
+        self.write_json(self.xdg_file(), self.make_sheet(name="new"))
+        self.write_json(self.legacy_file(), self.make_sheet(name="old"))
+        m, _, err = self.new_manager()
+        self.assertEqual([cs["name"] for cs in m.list_cheatsheets()], ["new"])
+        with open(self.legacy_file()) as f:
+            self.assertEqual(json.load(f)["cheatsheets"][0]["name"], "old")
+        self.assertEqual(err, "")
+
+    def test_legacy_symlink_left_in_place(self) -> None:
+        target = os.path.join(self.home, ".dotfiles", "cheatsheets.json")
+        self.write_json(target, self.make_sheet())
+        os.symlink(os.path.relpath(target, self.home), self.legacy_file())
+        m, _, err = self.new_manager()
+        self.assertEqual(m.storage_path, self.legacy_file())
+        self.assertTrue(os.path.islink(self.legacy_file()))
+        self.assertIsNotNone(m.get_cheatsheet("git_basics"))
+        self.assertFalse(os.path.lexists(self.xdg_file()))
+        self.assertIn("symlink", err)
+
+    def test_move_failure_falls_back_to_legacy(self) -> None:
+        self.write_json(self.legacy_file(), self.make_sheet())
+        with patch("cheatsheet.shutil.move", side_effect=OSError("disk full")):
+            m, _, err = self.new_manager()
+        self.assertEqual(m.storage_path, self.legacy_file())
+        self.assertIsNotNone(m.get_cheatsheet("git_basics"))
+        self.assertIn("could not move", err)
+
+    def test_explicit_path_never_migrates(self) -> None:
+        self.write_json(self.legacy_file(), self.make_sheet())
+        self.manager()
+        self.assertTrue(os.path.exists(self.legacy_file()))
+        self.assertFalse(os.path.lexists(self.xdg_file()))
+
+    def test_cli_default_storage_is_xdg(self) -> None:
+        with contextlib.redirect_stdout(io.StringIO()), patch("sys.stdin", io.StringIO("hi")):
+            self.assertEqual(main(["add", "--stdin", "--name", "t"]), 0)
+        with open(self.xdg_file()) as f:
+            self.assertEqual(json.load(f)["cheatsheets"][0]["content"], "hi")
+
+    def test_migration_notice_does_not_pollute_export(self) -> None:
+        self.write_json(self.legacy_file(), self.make_sheet())
+        out, err = io.StringIO(), io.StringIO()
+        with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+            self.assertEqual(main(["export", "git_basics"]), 0)
+        self.assertEqual(out.getvalue(), "git status\ngit log\n")
+        self.assertIn("Moved your cheat sheets", err.getvalue())
 
 
 class TestAddCheatsheet(CheatSheetTestCase):
