@@ -4,7 +4,7 @@ A simple command-line tool to manage a personal collection of text-based cheat s
 
 ## Features
 
-- Store cheat sheets directly in a JSON file in your home directory
+- Store cheat sheets in a single JSON file in your XDG data directory (`~/.local/share/cheatsheets/`)
 - Add cheat sheets from files or standard input
 - Organize cheat sheets with categories (tags)
 - Search functionality to find cheat sheets by name, category, or content
@@ -15,43 +15,34 @@ A simple command-line tool to manage a personal collection of text-based cheat s
 
 ### Requirements
 
-- Python 3.6+ (Recommended: Python 3.13.2)
-- No external dependencies (uses only the Python standard library)
+- Python 3.8+ (Recommended: Python 3.13)
+- [uv](https://docs.astral.sh/uv/)
+- No runtime dependencies (uses only the Python standard library)
 
 ### Setup
 
-1. Clone or download the repository:
+Clone the repository and install the `cheatsheet` command with uv:
 
 ```bash
-git clone https://github.com/yourusername/cheatsheet-cli.git
-cd cheatsheet-cli
+git clone https://github.com/jeeeppe/cheatsheets.git
+cd cheatsheets
+uv tool install .
 ```
 
-2. Make the script executable:
+This puts `cheatsheet` in uv's tool bin directory (usually `~/.local/bin`). If that directory is not on your `PATH` yet, run `uv tool update-shell`. After pulling changes, run `uv tool install --reinstall .` to update.
+
+To try it without installing, run it from the repository:
 
 ```bash
-chmod +x cheatsheet.py
+uv run cheatsheet list
 ```
 
-3. Create a symbolic link to make it available system-wide (optional):
+### Development
 
 ```bash
-ln -s "$(pwd)/cheatsheet.py" /usr/local/bin/cheatsheet
-```
-
-### Using UV (Optional)
-
-If you prefer to use a virtual environment with UV:
-
-```bash
-# Create a virtual environment
-uv venv
-
-# Activate the virtual environment
-source .venv/bin/activate
-
-# Install for development (if needed)
-pip install -e .
+uv run python -m unittest -v        # run the test suite
+uvx mypy                            # strict type check (configured in pyproject.toml)
+uv run --python 3.8 python -m unittest  # check the oldest supported Python
 ```
 
 ## Usage
@@ -135,7 +126,14 @@ cheatsheet export bash_commands
 
 ## Storage
 
-Cheat sheets are stored in a JSON file at `~/.cheatsheets.json`. The structure is:
+Cheat sheets are stored in a JSON file that follows the [XDG Base Directory Specification](https://specifications.freedesktop.org/basedir-spec/latest/):
+
+- `$XDG_DATA_HOME/cheatsheets/cheatsheets.json` when `XDG_DATA_HOME` is set to an absolute path
+- `~/.local/share/cheatsheets/cheatsheets.json` otherwise
+
+Older versions stored the file at `~/.cheatsheets.json`. The first time the new version runs, it moves that file to the location above and prints a one-line notice. If `~/.cheatsheets.json` is a symlink (for example, one managed by GNU Stow), it is left in place and still used, so the link is not broken. Re-point the link to the new location when convenient.
+
+The structure is:
 
 ```json
 {

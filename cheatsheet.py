@@ -8,23 +8,28 @@ A simple command-line tool to manage a personal collection of text-based cheat s
 from __future__ import annotations
 
 import argparse
+import copy
 import json
 import os
 import sys
 import re
 from datetime import datetime
 import shutil
-from typing import TypedDict, Optional
+from typing import Any, Optional, TypedDict, cast
 
 
-class CheatSheetData(TypedDict, total=False):
-    """Type definition for a cheat sheet data structure."""
+class _CheatSheetRequired(TypedDict):
+    """Keys every stored cheat sheet must have."""
     name: str
     content: str
     categories: list[str]
     description: str
     created_at: str
     updated_at: str
+
+
+class CheatSheetData(_CheatSheetRequired, total=False):
+    """A stored cheat sheet; keyword_path is reserved for the hierarchical-keyword design."""
     keyword_path: list[str]
 
 
@@ -32,9 +37,55 @@ class CheatSheetCollection(TypedDict):
     """Type definition for the cheat sheet collection structure."""
     cheatsheets: list[CheatSheetData]
 
+
 # Configuration
-DEFAULT_STORAGE_PATH: str = os.path.expanduser("~/.cheatsheets.json")
+APP_NAME = "cheatsheets"
 DEFAULT_STORAGE_STRUCTURE: CheatSheetCollection = {"cheatsheets": []}
+
+
+def _default_structure() -> CheatSheetCollection:
+    return copy.deepcopy(DEFAULT_STORAGE_STRUCTURE)
+
+
+def xdg_data_home() -> str:
+    """Return $XDG_DATA_HOME, or ~/.local/share when it is unset or not absolute."""
+    value = os.environ.get("XDG_DATA_HOME", "")
+    # The XDG Base Directory spec says relative paths are invalid and must be ignored.
+    if os.path.isabs(value):
+        return value
+    return os.path.join(os.path.expanduser("~"), ".local", "share")
+
+
+def default_storage_path() -> str:
+    return os.path.join(xdg_data_home(), APP_NAME, "cheatsheets.json")
+
+
+def legacy_storage_path() -> str:
+    return os.path.join(os.path.expanduser("~"), ".cheatsheets.json")
+
+
+def resolve_default_storage_path() -> str:
+    """Return the storage path to use by default, moving a pre-XDG file into place once."""
+    path = default_storage_path()
+    legacy = legacy_storage_path()
+    if os.path.exists(path) or not os.path.lexists(legacy):
+        return path
+
+    # Notices go to stderr so they never end up inside `export` output.
+    if os.path.islink(legacy):
+        # Moving a (possibly relative) symlink, e.g. one managed by GNU Stow, could break it.
+        print(f"Note: {legacy} is a symlink, so it was left in place and is still used. "
+              f"Point it at {path} to adopt the XDG location.", file=sys.stderr)
+        return legacy
+    try:
+        os.makedirs(os.path.dirname(path), mode=0o700, exist_ok=True)
+        shutil.move(legacy, path)
+    except OSError as e:
+        print(f"Warning: could not move {legacy} to {path} ({e}); still using {legacy}.",
+              file=sys.stderr)
+        return legacy
+    print(f"Moved your cheat sheets from {legacy} to {path}.", file=sys.stderr)
+    return path
 
 
 class CheatSheetManager:
@@ -43,28 +94,34 @@ class CheatSheetManager:
     storage_path: str
     cheatsheets: CheatSheetCollection
 
-    def __init__(self, storage_path: str = DEFAULT_STORAGE_PATH) -> None:
+    def __init__(self, storage_path: Optional[str] = None) -> None:
         """Initialize the CheatSheetManager with the storage path."""
-        self.storage_path = storage_path
+        self.storage_path = resolve_default_storage_path() if storage_path is None else storage_path
         self.cheatsheets = self._load_cheatsheets()
 
     def _load_cheatsheets(self) -> CheatSheetCollection:
         """Load cheatsheets from the storage file or create if it doesn't exist."""
         try:
             if not os.path.exists(self.storage_path):
+                parent = os.path.dirname(self.storage_path)
+                if parent:
+                    os.makedirs(parent, mode=0o700, exist_ok=True)
                 with open(self.storage_path, "w") as f:
                     json.dump(DEFAULT_STORAGE_STRUCTURE, f, indent=2)
-                return DEFAULT_STORAGE_STRUCTURE
+                return _default_structure()
 
             with open(self.storage_path, "r") as f:
-                data: CheatSheetCollection = json.load(f)
-                return data
+                raw: Any = json.load(f)
+            if not isinstance(raw, dict) or not isinstance(raw.get("cheatsheets"), list):
+                print(f"Error: Unexpected structure in {self.storage_path}")
+                return _default_structure()
+            return cast(CheatSheetCollection, raw)
         except json.JSONDecodeError:
             print(f"Error: Invalid JSON in {self.storage_path}")
-            return DEFAULT_STORAGE_STRUCTURE
+            return _default_structure()
         except Exception as e:
             print(f"Error loading cheatsheets: {str(e)}")
-            return DEFAULT_STORAGE_STRUCTURE
+            return _default_structure()
 
     def _save_cheatsheets(self) -> bool:
         """Save cheatsheets to the storage file."""
@@ -85,7 +142,7 @@ class CheatSheetManager:
     ) -> bool:
         """Add a new cheat sheet to the collection."""
         # Validate name
-        if not re.match(r'^[a-zA-Z0-9_-]+$', name):
+        if not re.fullmatch(r'[a-zA-Z0-9_-]+', name):
             print("Error: Cheat sheet name must contain only alphanumeric characters, underscores, and hyphens.")
             return False
 
@@ -96,7 +153,7 @@ class CheatSheetManager:
 
         # Create new cheat sheet
         now = datetime.now().isoformat()
-        new_cheatsheet = {
+        new_cheatsheet: CheatSheetData = {
             "name": name,
             "content": content,
             "categories": categories or [],
@@ -114,11 +171,7 @@ class CheatSheetManager:
         cheatsheets = self.cheatsheets["cheatsheets"]
 
         if category:
-            cheatsheets = [cs for cs in cheatsheets if category in cs["categories"]]
-
-        if not cheatsheets:
-            print("No cheat sheets found." + (f" (Category: {category})" if category else ""))
-            return []
+            return [cs for cs in cheatsheets if category in cs["categories"]]
 
         return cheatsheets
 
@@ -212,7 +265,8 @@ class DisplayFormatter:
         name_width = min(name_width, 30)  # Cap at 30 chars
 
         term_width = DisplayFormatter.get_terminal_width()
-        desc_width = term_width - name_width - 25  # 25 for categories column
+        # 25 for categories column; clamp so narrow terminals never yield a negative width
+        desc_width = max(term_width - name_width - 25, 10)
 
         # Header
         output = f"{'Name':<{name_width}} {'Categories':<20} {'Description'}\n"
@@ -253,7 +307,7 @@ class DisplayFormatter:
         return output
 
 
-def parse_args() -> argparse.Namespace:
+def parse_args(argv: Optional[list[str]] = None) -> argparse.Namespace:
     """Parse command line arguments."""
     parser = argparse.ArgumentParser(
         description="Manage a personal collection of text-based cheat sheets."
@@ -291,20 +345,20 @@ def parse_args() -> argparse.Namespace:
     export_parser.add_argument("name", help="Name of the cheat sheet to export")
     export_parser.add_argument("--file", help="Path to the output file")
 
-    return parser.parse_args()
+    return parser.parse_args(argv)
 
 
-def main() -> int:
+def main(argv: Optional[list[str]] = None, storage_path: Optional[str] = None) -> int:
     """Main function to handle command line interface."""
-    args = parse_args()
+    args = parse_args(argv)
 
     if not args.command:
         print("Error: No command specified. Use --help for available commands.")
         return 1
-        
-    manager = CheatSheetManager()
+
+    manager = CheatSheetManager(storage_path)
     formatter = DisplayFormatter()
-    
+
     if args.command == "add":
         # Read content from file or stdin
         content = ""
@@ -321,56 +375,62 @@ def main() -> int:
             except Exception as e:
                 print(f"Error reading from stdin: {str(e)}")
                 return 1
-                
+
         # Parse categories
-        categories = []
+        categories: list[str] = []
         if args.categories:
             categories = [cat.strip() for cat in args.categories.split(",")]
-            
+
         # Add the cheat sheet
         success = manager.add_cheatsheet(
             args.name, content, categories, args.description
         )
-        
+
         if success:
             print(f"Cheat sheet '{args.name}' added successfully.")
         return 0 if success else 1
-        
+
     elif args.command == "list":
         cheatsheets = manager.list_cheatsheets(args.category)
+        if not cheatsheets:
+            print("No cheat sheets found." + (f" (Category: {args.category})" if args.category else ""))
+            return 0
         print(formatter.format_cheatsheet_list(cheatsheets))
         return 0
-        
+
     elif args.command == "show":
         cheatsheet = manager.get_cheatsheet(args.name)
         if not cheatsheet:
             print(f"Error: Cheat sheet '{args.name}' not found.")
             return 1
-            
+
         print(formatter.format_cheatsheet_content(cheatsheet))
         return 0
-        
+
     elif args.command == "search":
         results = manager.search_cheatsheets(args.query)
         if not results:
             print(f"No cheat sheets found matching '{args.query}'.")
             return 0
-            
+
         print(f"Found {len(results)} cheat sheet(s) matching '{args.query}':")
         print(formatter.format_cheatsheet_list(results))
         return 0
-        
+
     elif args.command == "remove":
         success = manager.remove_cheatsheet(args.name)
         if success:
             print(f"Cheat sheet '{args.name}' removed successfully.")
         return 0 if success else 1
-        
+
     elif args.command == "export":
         success = manager.export_cheatsheet(args.name, args.file)
         if success and args.file:
             print(f"Cheat sheet '{args.name}' exported to '{args.file}' successfully.")
         return 0 if success else 1
+
+    # Unreachable: argparse restricts commands to the subparsers above.
+    return 1
 
 
 if __name__ == "__main__":

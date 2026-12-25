@@ -1,0 +1,22 @@
+[project]
+name = "cheatsheets"
+version = "0.1.0"
+description = "Command-line tool for managing a personal collection of text-based cheat sheets"
+readme = "README.md"
+requires-python = ">=3.8"
+dependencies = []
+
+[project.scripts]
+cheatsheet = "cheatsheet:main"
+
+[build-system]
+# uv_build only packages directories, and this project is a single module.
+requires = ["setuptools>=61"]
+build-backend = "setuptools.build_meta"
+
+[tool.setuptools]
+py-modules = ["cheatsheet"]
+
+[tool.mypy]
+strict = true
+files = ["cheatsheet.py"]
